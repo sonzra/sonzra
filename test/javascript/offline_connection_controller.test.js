@@ -198,3 +198,104 @@ describe("global offline detection mode (#51)", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
+
+describe("manual Offline Mode toggle & banner UX (#52)", () => {
+  let application
+  let controller
+  let fetchMock
+  let storageData
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    storageData = new Map()
+    vi.stubGlobal("localStorage", {
+      getItem: (key) => (storageData.has(key) ? storageData.get(key) : null),
+      setItem: (key, value) => storageData.set(key, String(value)),
+      removeItem: (key) => storageData.delete(key),
+      clear: () => storageData.clear()
+    })
+    fetchMock = vi.fn(async () => ({ ok: true }))
+    vi.stubGlobal("fetch", fetchMock)
+    Object.defineProperty(navigator, "onLine", { value: true, configurable: true })
+    delete document.body.dataset.connectivityState
+    delete document.body.dataset.manualOfflineMode
+    document.body.innerHTML = `
+      <main data-controller="offline-connection" data-offline-connection-shell-value="false">
+        <aside id="offline-banner" data-offline-connection-target="banner" hidden>
+          <span data-offline-connection-target="bannerMessage"></span>
+          <a href="/offline_downloads">Downloads</a>
+          <button type="button" data-offline-connection-target="retry">Retry</button>
+          <button type="button" data-offline-connection-target="exitOffline" hidden>Exit Offline Mode</button>
+        </aside>
+        <button type="button" data-offline-connection-target="manualToggle" aria-pressed="false">Offline Mode</button>
+      </main>
+    `
+    application = Application.start()
+    application.register("offline-connection", OfflineConnectionController)
+    await Promise.resolve()
+    controller = application.getControllerForElementAndIdentifier(
+      document.querySelector("[data-controller='offline-connection']"),
+      "offline-connection"
+    )
+  })
+
+  afterEach(() => {
+    application?.stop()
+    localStorage.clear()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it("persists manual Offline Mode, shows banner, and emits offline event", () => {
+    const events = []
+    window.addEventListener("sonzra:connectivity-change", (e) => events.push(e.detail))
+
+    controller.enableManualOffline()
+
+    expect(localStorage.getItem("sonzra:manual-offline-mode")).toBe("true")
+    expect(document.body.dataset.manualOfflineMode).toBe("true")
+    expect(document.body.dataset.connectivityState).toBe("offline")
+    expect(document.querySelector("#offline-banner").hidden).toBe(false)
+    expect(document.querySelector("[data-offline-connection-target='manualToggle']").getAttribute("aria-pressed")).toBe("true")
+    expect(events[events.length - 1]).toMatchObject({ state: "offline", manual: true })
+  })
+
+  it("stays offline and prompts to exit when server becomes reachable during manual Offline Mode", async () => {
+    controller.enableManualOffline()
+    fetchMock.mockResolvedValue({ ok: true })
+
+    await controller.check()
+
+    expect(document.body.dataset.connectivityState).toBe("offline")
+    expect(document.body.dataset.manualOfflineMode).toBe("true")
+    expect(document.querySelector("[data-offline-connection-target='bannerMessage']").textContent).toBe("Back online — Exit Offline Mode?")
+    expect(document.querySelector("[data-offline-connection-target='exitOffline']").hidden).toBe(false)
+  })
+
+  it("clears manual Offline Mode and returns online when user exits", () => {
+    const events = []
+    window.addEventListener("sonzra:connectivity-change", (e) => events.push(e.detail))
+    controller.enableManualOffline()
+
+    controller.disableManualOffline()
+
+    expect(localStorage.getItem("sonzra:manual-offline-mode")).toBe(null)
+    expect(document.body.dataset.manualOfflineMode).toBe("false")
+    expect(document.body.dataset.connectivityState).toBe("online")
+    expect(document.querySelector("#offline-banner").hidden).toBe(true)
+    expect(events[events.length - 1]).toMatchObject({ state: "online", manual: false })
+  })
+
+  it("restores manual Offline Mode from localStorage on connect", async () => {
+    application.stop()
+    localStorage.setItem("sonzra:manual-offline-mode", "true")
+    application = Application.start()
+    application.register("offline-connection", OfflineConnectionController)
+    await Promise.resolve()
+
+    expect(document.body.dataset.manualOfflineMode).toBe("true")
+    expect(document.body.dataset.connectivityState).toBe("offline")
+    expect(document.querySelector("#offline-banner").hidden).toBe(false)
+  })
+})

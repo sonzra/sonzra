@@ -3,9 +3,10 @@ import { Controller } from "@hotwired/stimulus"
 const PROBE_TIMEOUT_MS = 3_000
 const OFFLINE_POLL_INTERVAL_MS = 10_000
 const MAX_TRANSIENT_FAILURES = 2
+const MANUAL_OFFLINE_KEY = "sonzra:manual-offline-mode"
 
 export default class extends Controller {
-  static targets = [ "status", "retry", "navigationLink" ]
+  static targets = [ "status", "retry", "navigationLink", "banner", "bannerMessage", "exitOffline", "manualToggle" ]
   static values = {
     shell: { type: Boolean, default: true }
   }
@@ -13,7 +14,9 @@ export default class extends Controller {
   connect() {
     this.checking = false
     this.consecutiveFailures = 0
-    this.connected = !this.shellValue
+    this.manualOffline = this.readManualOffline()
+    this.serverReachable = !this.shellValue && !this.manualOffline
+    this.connected = !this.shellValue && !this.manualOffline
     this.boundOnline = () => this.check()
     this.boundOffline = () => this.check({ immediate: true })
     this.boundFocus = () => this.check()
@@ -27,12 +30,19 @@ export default class extends Controller {
     window.addEventListener("sonzra:network-error", this.boundNetworkError)
     document.addEventListener("visibilitychange", this.boundVisibility)
 
-    if (this.shellValue) {
-      this.setConnectivityState("offline", { emit: false })
+    this.syncManualToggleState()
+
+    if (this.manualOffline) {
+      this.setConnectivityState("offline", { emit: false, manual: true, serverReachable: false })
+      this.updateBanner("Offline Mode on", { showRetry: false, showExit: true })
+      this.startPolling()
+    } else if (this.shellValue) {
+      this.setConnectivityState("offline", { emit: false, manual: false, serverReachable: false })
       this.startPolling()
       this.check()
     } else {
-      this.setConnectivityState("online", { emit: false })
+      this.setConnectivityState("online", { emit: false, manual: false, serverReachable: true })
+      this.hideBanner()
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
         this.check({ immediate: true })
       }
@@ -60,16 +70,49 @@ export default class extends Controller {
     this.showOffline()
   }
 
+  toggleManualOffline(event) {
+    event?.preventDefault()
+    if (this.manualOffline) {
+      this.disableManualOffline()
+    } else {
+      this.enableManualOffline()
+    }
+  }
+
+  enableManualOffline() {
+    this.manualOffline = true
+    this.connected = false
+    this.writeManualOffline(true)
+    this.syncManualToggleState()
+    this.setStatus("offline", "Offline Mode on")
+    this.updateBanner("Offline Mode on", { showRetry: false, showExit: true })
+    this.setConnectivityState("offline", { emit: true, manual: true, serverReachable: false })
+    this.startPolling()
+  }
+
+  disableManualOffline() {
+    this.manualOffline = false
+    this.consecutiveFailures = 0
+    this.writeManualOffline(false)
+    this.syncManualToggleState()
+    this.connected = true
+    this.serverReachable = true
+    this.stopPolling()
+    this.hideBanner()
+    this.setStatus("online", "Back online")
+    this.setConnectivityState("online", { emit: true, manual: false, serverReachable: true })
+  }
+
   async check(event) {
     const isDomEvent = typeof event?.preventDefault === "function"
     if (isDomEvent) event.preventDefault()
 
     const options = isDomEvent ? {} : (event || {})
     if (this.checking) return
-    if (this.shellValue && this.connected) return
+    if (this.shellValue && !this.manualOffline && this.connected) return
 
     this.checking = true
-    if (this.shellValue || !this.connected) {
+    if ((this.shellValue || !this.connected) && !this.manualOffline) {
       this.setStatus("checking", "Checking connection…")
       this.retryTargets.forEach((target) => { target.disabled = true })
     }
@@ -80,18 +123,27 @@ export default class extends Controller {
       const response = await fetch("/up", { cache: "no-store", signal: abortController.signal })
       if (!response.ok) throw new Error("Sonzra is unavailable")
 
-      const wasOffline = !this.connected
+      this.serverReachable = true
       this.consecutiveFailures = 0
+
+      if (this.manualOffline) {
+        this.updateBanner("Back online — Exit Offline Mode?", { showRetry: false, showExit: true })
+        return
+      }
+
+      const wasOffline = !this.connected
       this.connected = true
       this.stopPolling()
+      this.hideBanner()
       this.setStatus("online", "Back online")
       this.retryTargets.forEach((target) => { target.hidden = true })
-      this.setConnectivityState("online", { emit: wasOffline || this.shellValue })
+      this.setConnectivityState("online", { emit: wasOffline || this.shellValue, manual: false, serverReachable: true })
 
       if (this.shellValue && !this.isAudioActivelyPlaying()) {
         this.reloadTimeout = window.setTimeout(() => window.location.reload(), 700)
       }
     } catch (error) {
+      this.serverReachable = false
       this.handleProbeFailure(error, options)
     } finally {
       window.clearTimeout(timer)
@@ -103,8 +155,15 @@ export default class extends Controller {
   }
 
   handleProbeFailure(error, { immediate = false, fromBackground = false } = {}) {
+    if (this.manualOffline) {
+      this.updateBanner("Offline Mode on", { showRetry: false, showExit: true })
+      this.startPolling()
+      return
+    }
+
     if (this.shellValue) {
       this.showOffline()
+      this.updateBanner("Offline — playing downloads only", { showRetry: true, showExit: false })
       this.startPolling()
       return
     }
@@ -116,11 +175,13 @@ export default class extends Controller {
 
     if (shouldFlipOffline && this.connected) {
       this.connected = false
-      this.setConnectivityState("offline", { emit: true })
+      this.setConnectivityState("offline", { emit: true, manual: false, serverReachable: false })
       this.showOffline()
+      this.updateBanner("Offline — playing downloads only", { showRetry: true, showExit: false })
       this.startPolling()
     } else if (!this.connected) {
       this.showOffline()
+      this.updateBanner("Offline — playing downloads only", { showRetry: true, showExit: false })
     }
   }
 
@@ -140,12 +201,53 @@ export default class extends Controller {
     return Boolean(audio && !audio.paused && !audio.ended)
   }
 
-  setConnectivityState(state, { emit = true } = {}) {
+  setConnectivityState(state, { emit = true, manual = this.manualOffline, serverReachable = this.serverReachable } = {}) {
     document.body.dataset.connectivityState = state
+    document.body.dataset.manualOfflineMode = String(Boolean(manual))
     if (emit) {
       window.dispatchEvent(new CustomEvent("sonzra:connectivity-change", {
-        detail: { state, shell: this.shellValue }
+        detail: { state, manual: Boolean(manual), serverReachable: Boolean(serverReachable), shell: this.shellValue }
       }))
+    }
+  }
+
+  updateBanner(message, { showRetry = false, showExit = false } = {}) {
+    this.bannerTargets.forEach((banner) => { banner.hidden = false })
+    this.bannerMessageTargets.forEach((target) => { target.textContent = message })
+    this.retryTargets.forEach((target) => { target.hidden = !showRetry })
+    this.exitOfflineTargets.forEach((target) => { target.hidden = !showExit })
+  }
+
+  hideBanner() {
+    this.bannerTargets.forEach((banner) => { banner.hidden = true })
+    this.exitOfflineTargets.forEach((target) => { target.hidden = true })
+  }
+
+  syncManualToggleState() {
+    document.body.dataset.manualOfflineMode = String(this.manualOffline)
+    this.manualToggleTargets.forEach((toggle) => {
+      toggle.setAttribute("aria-pressed", String(this.manualOffline))
+      toggle.classList.toggle("is-active", this.manualOffline)
+    })
+  }
+
+  readManualOffline() {
+    try {
+      return globalThis.localStorage?.getItem?.(MANUAL_OFFLINE_KEY) === "true"
+    } catch (_) {
+      return false
+    }
+  }
+
+  writeManualOffline(enabled) {
+    try {
+      if (enabled) {
+        globalThis.localStorage?.setItem?.(MANUAL_OFFLINE_KEY, "true")
+      } else {
+        globalThis.localStorage?.removeItem?.(MANUAL_OFFLINE_KEY)
+      }
+    } catch (_) {
+      // Storage may be unavailable in restricted contexts.
     }
   }
 

@@ -90,7 +90,15 @@ export default class extends Controller {
   }
 
   isOffline() {
-    return this.offlineMode || document.body?.dataset?.connectivityState === "offline" || (typeof navigator !== "undefined" && navigator.onLine === false)
+    if (this.offlineMode) return true
+    if (document.body?.dataset?.manualOfflineMode === "true") return true
+    if (document.body?.dataset?.connectivityState === "offline") return true
+    try {
+      if (globalThis.localStorage?.getItem?.("sonzra:manual-offline-mode") === "true") return true
+    } catch (_) {
+      // Storage may be unavailable.
+    }
+    return typeof navigator !== "undefined" && navigator.onLine === false
   }
 
   handleConnectivityChange(event) {
@@ -225,7 +233,7 @@ export default class extends Controller {
   }
 
   recordRecommendationStart(collectionId) {
-    if (!collectionId) return
+    if (!collectionId || this.isOffline()) return
 
     fetch(`/recommendation_collections/${collectionId}/events`, {
       method: "POST",
@@ -630,9 +638,28 @@ export default class extends Controller {
     } else if (this.currentIndex >= this.queue.length - 1) {
       this.stopPlayback()
     } else {
-      this.playQueueIndex(this.currentIndex + 1)
+      this.playNextCandidateIndex(this.currentIndex + 1)
     }
     this.advancingQueue = false
+  }
+
+  playNextCandidateIndex(startIndex) {
+    if (!this.isOffline()) {
+      this.playQueueIndex(startIndex)
+      return
+    }
+
+    const store = new OfflineMediaStore({ scope: document.body?.dataset?.offlineMediaScopeValue })
+    const downloadedSources = new Set(store.catalog().map((item) => item.source).filter(Boolean))
+    for (let index = startIndex; index < this.queue.length; index += 1) {
+      if (downloadedSources.has(this.queue[index]?.source)) {
+        this.playQueueIndex(index)
+        return
+      }
+    }
+
+    this.pause("offline-unavailable")
+    this.showFeedback("Not available offline — open Downloads to play saved music.")
   }
 
   handleBuffering() {
@@ -1964,7 +1991,7 @@ export default class extends Controller {
   }
 
   async showLyricsTab() {
-    if (this.offlineMode) return
+    if (this.isOffline()) return
 
     this.setExpandedView("lyrics")
     await this.loadLyrics()
@@ -1985,6 +2012,8 @@ export default class extends Controller {
   }
 
   async loadLyrics() {
+    if (this.isOffline()) return
+
     const track = this.currentTrack
     const url = this.lyricsUrl(track)
     if (!track?.itemId || !url || !this.hasLyricsStatusTarget) {
@@ -2163,7 +2192,7 @@ export default class extends Controller {
   }
 
   async maybeExtendRadioQueue({ force = false } = {}) {
-    if (this.offlineMode) return
+    if (this.isOffline()) return
 
     if (!this.radioEnabled || !this.currentTrack?.radioEligible || !this.currentTrack?.radioUrl || this.loadingRadioQueue) return
 
@@ -2218,7 +2247,7 @@ export default class extends Controller {
   }
 
   async persistPreferences() {
-    if (this.offlineMode || !this.hasPreferencesUrlValue) return
+    if (this.isOffline() || !this.hasPreferencesUrlValue) return
 
     try {
       await fetch(this.preferencesUrlValue, {

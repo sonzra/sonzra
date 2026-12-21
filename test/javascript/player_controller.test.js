@@ -2063,6 +2063,76 @@ describe("player controller", () => {
     })
   })
 
+  describe("offline UX short-circuiting and queue skipping (#52)", () => {
+    it("treats manualOfflineMode as offline", () => {
+      document.body.dataset.manualOfflineMode = "true"
+      expect(controller.isOffline()).toBe(true)
+      delete document.body.dataset.manualOfflineMode
+    })
+
+    it("short-circuits optional background requests while offline", async () => {
+      const fetchMock = vi.fn(() => Promise.resolve({ ok: true, json: async () => ({}) }))
+      vi.stubGlobal("fetch", fetchMock)
+      document.body.dataset.connectivityState = "offline"
+      controller.radioEnabled = true
+      controller.currentTrack = {
+        itemId: "1",
+        source: "/audio/1.mp3",
+        radioEligible: true,
+        radioUrl: "/radio/1"
+      }
+      controller.queue = [ controller.currentTrack ]
+      controller.currentIndex = 0
+
+      controller.recordRecommendationStart("col-1")
+      await controller.maybeExtendRadioQueue({ force: true })
+      await controller.persistPreferences()
+      await controller.loadLyrics()
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      delete document.body.dataset.connectivityState
+    })
+
+    it("skips uncached tracks and plays the next downloaded track in queue while offline", () => {
+      document.body.dataset.offlineMediaScopeValue = "user-1"
+      document.body.dataset.connectivityState = "offline"
+      localStorage.setItem("sonzra:offline-media:user-1", JSON.stringify([
+        { source: "/audio/cached-3.mp3", title: "Cached 3" }
+      ]))
+      controller.queue = [
+        { source: "/audio/1.mp3", title: "Track 1" },
+        { source: "/audio/uncached-2.mp3", title: "Uncached 2" },
+        { source: "/audio/cached-3.mp3", title: "Cached 3" }
+      ]
+      controller.currentIndex = 0
+      const playQueueIndexSpy = vi.spyOn(controller, "playQueueIndex").mockImplementation(() => {})
+
+      controller.playNext()
+
+      expect(playQueueIndexSpy).toHaveBeenCalledWith(2)
+      delete document.body.dataset.connectivityState
+    })
+
+    it("pauses cleanly with feedback when no remaining queued track is downloaded offline", () => {
+      document.body.dataset.offlineMediaScopeValue = "user-1"
+      document.body.dataset.connectivityState = "offline"
+      localStorage.setItem("sonzra:offline-media:user-1", JSON.stringify([]))
+      controller.queue = [
+        { source: "/audio/1.mp3", title: "Track 1" },
+        { source: "/audio/uncached-2.mp3", title: "Uncached 2" }
+      ]
+      controller.currentIndex = 0
+      const pauseSpy = vi.spyOn(controller, "pause").mockImplementation(() => {})
+      const feedbackSpy = vi.spyOn(controller, "showFeedback").mockImplementation(() => {})
+
+      controller.playNext()
+
+      expect(pauseSpy).toHaveBeenCalledWith("offline-unavailable")
+      expect(feedbackSpy).toHaveBeenCalledWith("Not available offline — open Downloads to play saved music.")
+      delete document.body.dataset.connectivityState
+    })
+  })
+
   function addLyricsTargets() {
     document.querySelector("[data-controller='player']").insertAdjacentHTML("beforeend", `
       <button data-player-target="queueTab"></button><button data-player-target="lyricsTab"></button>

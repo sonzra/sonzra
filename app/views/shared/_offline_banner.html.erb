@@ -1,0 +1,9 @@
+<aside id="offline-banner" class="offline-banner" data-offline-connection-target="banner" data-turbo-permanent role="status" aria-live="polite" hidden>
+  <span class="offline-banner__dot" aria-hidden="true"></span>
+  <span class="offline-banner__message" data-offline-connection-target="bannerMessage">Offline — playing downloads only</span>
+  <div class="offline-banner__actions">
+    <%= link_to "Downloads", offline_downloads_path, class: "offline-banner__link" %>
+    <button type="button" class="offline-banner__button" data-offline-connection-target="retry" data-action="offline-connection#check">Retry</button>
+    <button type="button" class="offline-banner__button offline-banner__button--primary" data-offline-connection-target="exitOffline" data-action="offline-connection#disableManualOffline" hidden>Exit Offline Mode</button>
+  </div>
+</aside>
