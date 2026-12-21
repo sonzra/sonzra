@@ -15,6 +15,8 @@ const QUEUE_TRANSITION_DURATION = 320
 const LOOKAHEAD_BUFFER_THRESHOLD = 15
 const BACKGROUND_HANDOFF_THRESHOLD = 0.35
 const EXTENDED_IDLE_THRESHOLD_MS = 15 * 60 * 1000
+const INTERRUPTION_RESUME_WINDOW_MS = 10_000
+const MAX_PAUSE_DIAGNOSTICS = 25
 
 export default class extends Controller {
   static targets = ["shell", "audio", "artwork", "title", "artist", "toggle", "timeline", "elapsed", "duration", "miniProgress", "miniProgressBar", "queuePanel", "queueList", "queueFeedback", "expandedArtwork", "expandedTitle", "expandedArtist", "expandedToggle", "expandedTimeline", "expandedElapsed", "expandedDuration", "repeat", "shuffle", "favorite", "radio", "volume", "clearDialog", "queueView", "lyricsView", "queueTab", "lyricsTab", "lyricsStatus", "lyricsList", "lyricsFollow", "visualizer", "wifiPreload", "trackSkip", "jumpBack", "jumpForward", "playbackRate", "muteButton", "muteIcon", "sleepButton", "sleepBadge", "sleepDialog"]
@@ -29,6 +31,10 @@ export default class extends Controller {
     this.shuffleMode = false
     this.shuffledIndices = []
     this.pausedAt = null
+    this.explicitPauseReason = null
+    this.audioSessionInterruptedAt = null
+    this.observedAudioSession = null
+    this.pauseDiagnostics = []
     this.sleepTimerInterval = null
     this.sleepFadeInterval = null
     this.sleepTimerEndAt = null
@@ -68,6 +74,7 @@ export default class extends Controller {
     this.audioTarget.addEventListener("stalled", this.boundHandleBuffering)
     this.audioTarget.addEventListener("error", this.boundHandlePlaybackError)
     window.addEventListener("online", this.boundFlushOutbox)
+    window.addEventListener("sonzra:connectivity-change", this.boundHandleConnectivityChange)
     window.addEventListener("pagehide", this.boundHandlePageHide)
     window.addEventListener("pageshow", this.boundReconcilePlayback)
     window.addEventListener("pageshow", this.boundFlushOutbox)
@@ -80,6 +87,26 @@ export default class extends Controller {
     this.reconcilePlayback()
     this.syncPageTrackControls()
     this.flushOutbox()
+  }
+
+  isOffline() {
+    if (this.offlineMode) return true
+    if (document.body?.dataset?.manualOfflineMode === "true") return true
+    if (document.body?.dataset?.connectivityState === "offline") return true
+    try {
+      if (globalThis.localStorage?.getItem?.("sonzra:manual-offline-mode") === "true") return true
+    } catch (_) {
+      // Storage may be unavailable.
+    }
+    return typeof navigator !== "undefined" && navigator.onLine === false
+  }
+
+  handleConnectivityChange(event) {
+    if (event.detail?.state === "online") {
+      this.syncRetryAttempts = 0
+      this.clearSyncRetry()
+      this.flushOutbox()
+    }
   }
 
   offlineValueChanged(value) {
@@ -96,7 +123,9 @@ export default class extends Controller {
 
     this.persistQueue({ force: true })
     this.clearSyncRetry()
+    this.detachAudioSessionListener()
     window.removeEventListener("online", this.boundFlushOutbox)
+    window.removeEventListener("sonzra:connectivity-change", this.boundHandleConnectivityChange)
     window.removeEventListener("pageshow", this.boundFlushOutbox)
     window.removeEventListener("keydown", this.boundHandleKeyDown)
     this.audioTarget.removeEventListener("timeupdate", this.boundUpdateTimeline)
@@ -204,7 +233,7 @@ export default class extends Controller {
   }
 
   recordRecommendationStart(collectionId) {
-    if (!collectionId) return
+    if (!collectionId || this.isOffline()) return
 
     fetch(`/recommendation_collections/${collectionId}/events`, {
       method: "POST",
@@ -242,20 +271,29 @@ export default class extends Controller {
     }
   }
 
+  pause(reason = "user") {
+    this.requestExplicitPause(reason)
+    this.clearPlaybackRecovery()
+    if (this.hasAudioTarget && !this.audioTarget.paused) {
+      this.audioTarget.pause()
+    }
+  }
+
+  requestExplicitPause(reason = "user") {
+    this.explicitPauseReason = reason
+    this.playbackRequested = false
+    this.audioSessionInterruptedAt = null
+  }
+
   toggle() {
     this.configureAudioSession()
 
     if (!this.audioTarget.src) return
 
     if (this.audioTarget.paused) {
-      this.refreshStaleConnectionIfIdle()
-      this.playbackRequested = true
-      const playback = this.audioTarget.play()
-      this.monitorPlayback(playback)
+      this.play()
     } else {
-      this.playbackRequested = false
-      this.clearPlaybackRecovery()
-      this.audioTarget.pause()
+      this.pause()
     }
   }
 
@@ -477,6 +515,8 @@ export default class extends Controller {
 
   handlePlay() {
     this.pausedAt = null
+    this.explicitPauseReason = null
+    this.audioSessionInterruptedAt = null
     this.setReconnectingState(false)
     this.syncPlayingState()
     this.startVisualizer()
@@ -491,7 +531,22 @@ export default class extends Controller {
 
   handlePause() {
     this.pausedAt = Date.now()
-    this.playbackRequested = false
+    const explicitReason = this.explicitPauseReason
+    this.explicitPauseReason = null
+    if (explicitReason) {
+      this.playbackRequested = false
+      this.audioSessionInterruptedAt = null
+      this.recordPauseDiagnostic(`explicit-${explicitReason}`)
+    } else if (this.audioTarget?.ended) {
+      this.playbackRequested = false
+      this.audioSessionInterruptedAt = null
+      this.recordPauseDiagnostic("ended")
+    } else {
+      if (this.playbackRequested && this.audioSessionInterruptedAt == null) {
+        this.audioSessionInterruptedAt = this.pausedAt
+      }
+      this.recordPauseDiagnostic("unexpected-dom-pause")
+    }
     this.cancelPreload()
     this.setReconnectingState(false)
     this.syncPlayingState()
@@ -504,6 +559,53 @@ export default class extends Controller {
     this.persistQueue({ force: true })
   }
 
+  handleAudioSessionStateChange() {
+    const session = this.observedAudioSession || navigator.audioSession
+    const state = session?.state
+    if (!state) return
+
+    if (state === "interrupted") {
+      if (this.playbackRequested) {
+        this.audioSessionInterruptedAt = Date.now()
+        this.recordPauseDiagnostic("audio-session-interrupted")
+      }
+      return
+    }
+
+    if (state === "active" && this.audioSessionInterruptedAt != null) {
+      const elapsed = Date.now() - this.audioSessionInterruptedAt
+      this.audioSessionInterruptedAt = null
+      if (this.playbackRequested && !this.audioTarget?.ended && this.audioTarget?.paused) {
+        if (elapsed <= INTERRUPTION_RESUME_WINDOW_MS) {
+          this.recordPauseDiagnostic("audio-session-auto-resume")
+          this.monitorPlayback(this.audioTarget.play())
+        } else {
+          this.playbackRequested = false
+          this.recordPauseDiagnostic("audio-session-resume-window-expired")
+        }
+      }
+    }
+  }
+
+  recordPauseDiagnostic(reason) {
+    if (!Array.isArray(this.pauseDiagnostics)) this.pauseDiagnostics = []
+    const entry = {
+      reason,
+      timestamp: Date.now(),
+      visibilityState: typeof document !== "undefined" ? document.visibilityState : "unknown",
+      audioSessionState: (typeof navigator !== "undefined" ? navigator.audioSession?.state : null) || null,
+      networkState: this.hasAudioTarget ? this.audioTarget.networkState : null,
+      readyState: this.hasAudioTarget ? this.audioTarget.readyState : null,
+      errorCode: this.hasAudioTarget ? (this.audioTarget.error?.code ?? null) : null
+    }
+    this.pauseDiagnostics.push(entry)
+    if (this.pauseDiagnostics.length > MAX_PAUSE_DIAGNOSTICS) {
+      this.pauseDiagnostics.splice(0, this.pauseDiagnostics.length - MAX_PAUSE_DIAGNOSTICS)
+    }
+    console.debug?.("[Sonzra Audio]", entry)
+    return entry
+  }
+
   reportProgress() {
     this.reportPlayback("progress")
   }
@@ -513,6 +615,7 @@ export default class extends Controller {
 
     if (this.sleepTimerMode === "track") {
       this.clearSleepTimer()
+      this.requestExplicitPause("sleep-timer")
       this.audioTarget?.pause()
       return
     }
@@ -535,9 +638,28 @@ export default class extends Controller {
     } else if (this.currentIndex >= this.queue.length - 1) {
       this.stopPlayback()
     } else {
-      this.playQueueIndex(this.currentIndex + 1)
+      this.playNextCandidateIndex(this.currentIndex + 1)
     }
     this.advancingQueue = false
+  }
+
+  playNextCandidateIndex(startIndex) {
+    if (!this.isOffline()) {
+      this.playQueueIndex(startIndex)
+      return
+    }
+
+    const store = new OfflineMediaStore({ scope: document.body?.dataset?.offlineMediaScopeValue })
+    const downloadedSources = new Set(store.catalog().map((item) => item.source).filter(Boolean))
+    for (let index = startIndex; index < this.queue.length; index += 1) {
+      if (downloadedSources.has(this.queue[index]?.source)) {
+        this.playQueueIndex(index)
+        return
+      }
+    }
+
+    this.pause("offline-unavailable")
+    this.showFeedback("Not available offline — open Downloads to play saved music.")
   }
 
   handleBuffering() {
@@ -691,6 +813,7 @@ export default class extends Controller {
     this.loadTrack(this.queue[this.currentIndex], {
       startPosition: selectedSource === rememberedSource ? Number(persistedState.position) || 0 : 0
     })
+    this.requestExplicitPause("offline-queue-init")
     this.audioTarget.pause()
     this.persistQueue({ force: true })
     this.renderQueue()
@@ -711,6 +834,7 @@ export default class extends Controller {
     }
 
     this.loadTrack(track, { startPosition: this.savedPosition })
+    this.requestExplicitPause("restore")
     this.audioTarget.pause()
   }
 
@@ -1231,7 +1355,7 @@ export default class extends Controller {
     this.hasReportedStart = false
     this.pausedAt = null
     this.lastReportedPosition = 0
-    this.playbackRequested = false
+    this.requestExplicitPause("clear")
     this.clearPlaybackRecovery()
     this.audioTarget.pause()
     this.audioTarget.removeAttribute("src")
@@ -1322,6 +1446,7 @@ export default class extends Controller {
     const remainingMs = this.sleepTimerEndAt - Date.now()
     if (remainingMs <= 0) {
       this.clearSleepFadeInterval()
+      this.requestExplicitPause("sleep-timer")
       this.audioTarget?.pause()
       if (this.hasAudioTarget && this.sleepOriginalVolume != null) {
         this.audioTarget.volume = this.sleepOriginalVolume
@@ -1603,7 +1728,7 @@ export default class extends Controller {
       occurredAt: new Date().toISOString()
     }
 
-    if (this.offlineMode || !this.currentTrack.reportingUrl) {
+    if (this.isOffline() || !this.currentTrack.reportingUrl) {
       this.outbox?.enqueue(payload)?.catch(() => {})
       return
     }
@@ -1631,6 +1756,7 @@ export default class extends Controller {
         }
       }).catch(() => {
         this.outbox?.enqueue(payload)?.catch(() => {})
+        window.dispatchEvent(new CustomEvent("sonzra:network-error", { detail: { source: "playback-report" } }))
       })
     } catch (_) {
       this.outbox?.enqueue(payload)?.catch(() => {})
@@ -1646,7 +1772,7 @@ export default class extends Controller {
 
   async flushOutbox() {
     if (this.isFlushingOutbox || !this.outbox || !this.outbox.supported()) return
-    if (this.offlineMode || (typeof navigator !== "undefined" && navigator.onLine === false)) return
+    if (this.isOffline()) return
 
     this.isFlushingOutbox = true
     let totalSynced = 0
@@ -1865,7 +1991,7 @@ export default class extends Controller {
   }
 
   async showLyricsTab() {
-    if (this.offlineMode) return
+    if (this.isOffline()) return
 
     this.setExpandedView("lyrics")
     await this.loadLyrics()
@@ -1886,6 +2012,8 @@ export default class extends Controller {
   }
 
   async loadLyrics() {
+    if (this.isOffline()) return
+
     const track = this.currentTrack
     const url = this.lyricsUrl(track)
     if (!track?.itemId || !url || !this.hasLyricsStatusTarget) {
@@ -2064,7 +2192,7 @@ export default class extends Controller {
   }
 
   async maybeExtendRadioQueue({ force = false } = {}) {
-    if (this.offlineMode) return
+    if (this.isOffline()) return
 
     if (!this.radioEnabled || !this.currentTrack?.radioEligible || !this.currentTrack?.radioUrl || this.loadingRadioQueue) return
 
@@ -2119,7 +2247,7 @@ export default class extends Controller {
   }
 
   async persistPreferences() {
-    if (this.offlineMode || !this.hasPreferencesUrlValue) return
+    if (this.isOffline() || !this.hasPreferencesUrlValue) return
 
     try {
       await fetch(this.preferencesUrlValue, {
@@ -2220,11 +2348,13 @@ export default class extends Controller {
     this.boundHandlePageHide = this.handlePageHide.bind(this)
     this.boundReconcilePlayback = this.reconcilePlayback.bind(this)
     this.boundHandleVisibilityChange = this.handleVisibilityChange.bind(this)
+    this.boundHandleAudioSessionStateChange = this.handleAudioSessionStateChange.bind(this)
     this.boundHandleNativeMediaCommand = this.handleNativeMediaCommand.bind(this)
     this.boundSyncPageTrackControls = this.syncPageTrackControls.bind(this)
     this.boundDismissQueueMenu = this.dismissQueueMenu.bind(this)
     this.boundUpdateQueueScrollHint = this.updateQueueScrollHint.bind(this)
     this.boundFlushOutbox = this.flushOutbox.bind(this)
+    this.boundHandleConnectivityChange = this.handleConnectivityChange.bind(this)
     this.boundHandleKeyDown = this.handleKeyDown.bind(this)
     this.boundTickSleepTimer = this.tickSleepTimer.bind(this)
   }
@@ -2356,8 +2486,10 @@ export default class extends Controller {
   handleNativeMediaCommand(event) {
     switch (event.detail?.command) {
       case "play":
+        this.play()
+        break
       case "pause":
-        this.toggle()
+        this.pause()
         break
       case "next":
         this.next()
@@ -2399,9 +2531,12 @@ export default class extends Controller {
     try {
       const artwork = new URL(this.currentTrack.artwork || "/brand/sonzra-mark.svg", window.location.origin).href
       mediaSession.metadata = new MediaMetadata({ title, artist, artwork: [ { src: artwork } ] })
-      mediaSession.playbackState = (this.playbackRequested || !this.audioTarget?.paused) ? "playing" : "paused"
-      mediaSession.setActionHandler("play", () => this.toggle())
-      mediaSession.setActionHandler("pause", () => this.toggle())
+      const activelyPlaying = !this.audioTarget?.paused
+      const transitioningTrack = this.playbackRequested && this.audioSessionInterruptedAt == null
+      mediaSession.playbackState = (activelyPlaying || transitioningTrack) ? "playing" : "paused"
+      mediaSession.setActionHandler("play", () => this.play())
+      mediaSession.setActionHandler("pause", () => this.pause())
+      mediaSession.setActionHandler("stop", () => this.pause())
       mediaSession.setActionHandler("previoustrack", () => this.previous())
       mediaSession.setActionHandler("nexttrack", () => this.next())
       mediaSession.setActionHandler("seekbackward", (details) => this.skipBackward(details?.seekOffset || 15))
@@ -2433,9 +2568,25 @@ export default class extends Controller {
 
     try {
       navigator.audioSession.type = "playback"
+      this.attachAudioSessionListener(navigator.audioSession)
     } catch (_) {
       // Audio Session is optional; unsupported browsers use HTML audio normally.
     }
+  }
+
+  attachAudioSessionListener(session) {
+    if (!session?.addEventListener || this.observedAudioSession === session) return
+
+    this.detachAudioSessionListener()
+    session.addEventListener("statechange", this.boundHandleAudioSessionStateChange)
+    this.observedAudioSession = session
+  }
+
+  detachAudioSessionListener() {
+    if (!this.observedAudioSession) return
+
+    this.observedAudioSession.removeEventListener?.("statechange", this.boundHandleAudioSessionStateChange)
+    this.observedAudioSession = null
   }
 
   syncPageTrackControls() {

@@ -1793,6 +1793,346 @@ describe("player controller", () => {
     })
   })
 
+  describe("explicit play/pause/stop MediaSession and native media handlers (#48)", () => {
+    it("wires mediaSession play, pause, and stop handlers idempotently instead of toggling", () => {
+      const actionHandlers = {}
+      const mockMediaSession = {
+        metadata: null,
+        playbackState: "none",
+        setActionHandler: vi.fn((action, handler) => { actionHandlers[action] = handler }),
+        setPositionState: vi.fn()
+      }
+      class MockMediaMetadata { constructor(data) { Object.assign(this, data) } }
+      vi.stubGlobal("MediaMetadata", MockMediaMetadata)
+      vi.stubGlobal("navigator", { mediaSession: mockMediaSession })
+
+      controller.currentTrack = { source: "/audio/track.mp3", title: "Track", artist: "Artist" }
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+
+      controller.syncBrowserMedia()
+
+      // Duplicate play while already playing does not pause
+      actionHandlers.play()
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      actionHandlers.play()
+      expect(controller.audioTarget.pause).not.toHaveBeenCalled()
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+
+      // Duplicate pause while already paused does not resume, and clears playbackRequested
+      actionHandlers.pause()
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(1)
+      expect(controller.playbackRequested).toBe(false)
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      controller.playbackRequested = true
+      controller.playbackRecoveryTimeout = window.setTimeout(() => {}, 5_000)
+      actionHandlers.pause()
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(1)
+      expect(controller.playbackRequested).toBe(false)
+      expect(controller.playbackRecoveryTimeout).toBe(null)
+
+      // Stop handler delegates to pause()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      controller.playbackRequested = true
+      actionHandlers.stop()
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(2)
+      expect(controller.playbackRequested).toBe(false)
+    })
+
+    it("handles native media play/pause commands idempotently", () => {
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "play" } }))
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "play" } }))
+      expect(controller.audioTarget.pause).not.toHaveBeenCalled()
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "pause" } }))
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "pause" } }))
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+    })
+
+    it("keeps toggle() as a no-op when audioTarget has no src", () => {
+      controller.audioTarget.removeAttribute("src")
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+
+      controller.toggle()
+
+      expect(controller.audioTarget.play).not.toHaveBeenCalled()
+      expect(controller.audioTarget.pause).not.toHaveBeenCalled()
+    })
+  })
+
+  describe("audioSession interruption recovery & pause diagnostics (#49)", () => {
+    it("preserves playbackRequested on unexpected DOM pause and records diagnostic metadata", () => {
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {})
+      controller.audioTarget.src = "/audio/track.mp3"
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" })
+      controller.playbackRequested = true
+
+      controller.handlePause()
+
+      expect(controller.playbackRequested).toBe(true)
+      expect(controller.pauseDiagnostics.length).toBeGreaterThanOrEqual(1)
+      const entry = controller.pauseDiagnostics[controller.pauseDiagnostics.length - 1]
+      expect(entry.reason).toBe("unexpected-dom-pause")
+      expect(entry.visibilityState).toBe("hidden")
+      expect(entry).toHaveProperty("networkState")
+      expect(entry).toHaveProperty("readyState")
+      expect(debugSpy).toHaveBeenCalled()
+    })
+
+    it("clears playbackRequested on explicit pause() and never auto-resumes on audioSession active", () => {
+      let stateChangeHandler = null
+      const mockAudioSession = {
+        type: "playback",
+        state: "active",
+        addEventListener: vi.fn((event, handler) => { if (event === "statechange") stateChangeHandler = handler }),
+        removeEventListener: vi.fn()
+      }
+      vi.stubGlobal("navigator", { audioSession: mockAudioSession })
+      controller.configureAudioSession()
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      controller.playbackRequested = true
+
+      controller.pause()
+      controller.handlePause()
+      expect(controller.playbackRequested).toBe(false)
+
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      mockAudioSession.state = "interrupted"
+      stateChangeHandler()
+      mockAudioSession.state = "active"
+      stateChangeHandler()
+
+      expect(controller.audioTarget.play).not.toHaveBeenCalled()
+    })
+
+    it("auto-resumes when audioSession returns interrupted -> active within 10s without explicit pause", () => {
+      const realNow = Date.now
+      let now = 1_000_000
+      vi.spyOn(Date, "now").mockImplementation(() => now)
+
+      let stateChangeHandler = null
+      const mockAudioSession = {
+        type: "playback",
+        state: "active",
+        addEventListener: vi.fn((event, handler) => { if (event === "statechange") stateChangeHandler = handler }),
+        removeEventListener: vi.fn()
+      }
+      vi.stubGlobal("navigator", { audioSession: mockAudioSession })
+      controller.configureAudioSession()
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      controller.playbackRequested = true
+
+      mockAudioSession.state = "interrupted"
+      stateChangeHandler()
+      controller.handlePause()
+      now += 4_000
+
+      mockAudioSession.state = "active"
+      stateChangeHandler()
+
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+      expect(controller.pauseDiagnostics.some((entry) => entry.reason === "audio-session-auto-resume")).toBe(true)
+
+      Date.now = realNow
+    })
+
+    it("does not auto-resume when interruption lasts longer than 10s", () => {
+      const realNow = Date.now
+      let now = 1_000_000
+      vi.spyOn(Date, "now").mockImplementation(() => now)
+
+      let stateChangeHandler = null
+      const mockAudioSession = {
+        type: "playback",
+        state: "active",
+        addEventListener: vi.fn((event, handler) => { if (event === "statechange") stateChangeHandler = handler }),
+        removeEventListener: vi.fn()
+      }
+      vi.stubGlobal("navigator", { audioSession: mockAudioSession })
+      controller.configureAudioSession()
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      controller.playbackRequested = true
+
+      mockAudioSession.state = "interrupted"
+      stateChangeHandler()
+      controller.handlePause()
+      now += 15_000
+
+      mockAudioSession.state = "active"
+      stateChangeHandler()
+
+      expect(controller.audioTarget.play).not.toHaveBeenCalled()
+      expect(controller.playbackRequested).toBe(false)
+      expect(controller.pauseDiagnostics.some((entry) => entry.reason === "audio-session-resume-window-expired")).toBe(true)
+
+      Date.now = realNow
+    })
+
+    it("reports actual DOM paused state to mediaSession.playbackState during unexpected pause", () => {
+      const mockMediaSession = {
+        metadata: null,
+        playbackState: "playing",
+        setActionHandler: vi.fn(),
+        setPositionState: vi.fn()
+      }
+      class MockMediaMetadata { constructor(data) { Object.assign(this, data) } }
+      vi.stubGlobal("MediaMetadata", MockMediaMetadata)
+      vi.stubGlobal("navigator", { mediaSession: mockMediaSession })
+
+      controller.currentTrack = { source: "/audio/track.mp3", title: "Track", artist: "Artist" }
+      controller.playbackRequested = true
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+
+      controller.handlePause()
+
+      expect(mockMediaSession.playbackState).toBe("paused")
+    })
+
+    it("caps pauseDiagnostics ring buffer at 25 entries", () => {
+      for (let i = 0; i < 35; i += 1) {
+        controller.recordPauseDiagnostic(`event-${i}`)
+      }
+      expect(controller.pauseDiagnostics.length).toBe(25)
+      expect(controller.pauseDiagnostics[0].reason).toBe("event-10")
+      expect(controller.pauseDiagnostics[24].reason).toBe("event-34")
+    })
+  })
+
+  describe("global connectivity state integration (#51)", () => {
+    it("skips playback report fetches when body connectivityState is offline even if navigator.onLine is true", async () => {
+      Object.defineProperty(navigator, "onLine", { configurable: true, value: true })
+      document.body.dataset.connectivityState = "offline"
+      const fetchMock = vi.fn(() => Promise.resolve({ ok: true }))
+      vi.stubGlobal("fetch", fetchMock)
+      controller.currentTrack = { source: "/audio/1.mp3", itemId: "1", reportingUrl: "/server_connections/1/playback_report" }
+      controller.outbox = { supported: () => true, enqueue: vi.fn(() => Promise.resolve()), pendingEvents: vi.fn(() => Promise.resolve([])) }
+
+      controller.reportPlayback("progress")
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(controller.outbox.enqueue).toHaveBeenCalled()
+      delete document.body.dataset.connectivityState
+    })
+
+    it("emits sonzra:network-error when a playback report fetch rejects", async () => {
+      delete document.body.dataset.connectivityState
+      const networkErrorSpy = vi.fn()
+      window.addEventListener("sonzra:network-error", networkErrorSpy)
+      vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("Network failed"))))
+      controller.currentTrack = { source: "/audio/1.mp3", itemId: "1", reportingUrl: "/server_connections/1/playback_report" }
+      controller.outbox = { supported: () => true, enqueue: vi.fn(() => Promise.resolve()), pendingEvents: vi.fn(() => Promise.resolve([])) }
+
+      controller.reportPlayback("progress")
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(networkErrorSpy).toHaveBeenCalled()
+      window.removeEventListener("sonzra:network-error", networkErrorSpy)
+    })
+
+    it("flushes outbox on sonzra:connectivity-change online event", () => {
+      const flushSpy = vi.spyOn(controller, "flushOutbox").mockImplementation(() => {})
+
+      window.dispatchEvent(new CustomEvent("sonzra:connectivity-change", { detail: { state: "online" } }))
+
+      expect(flushSpy).toHaveBeenCalled()
+    })
+  })
+
+  describe("offline UX short-circuiting and queue skipping (#52)", () => {
+    it("treats manualOfflineMode as offline", () => {
+      document.body.dataset.manualOfflineMode = "true"
+      expect(controller.isOffline()).toBe(true)
+      delete document.body.dataset.manualOfflineMode
+    })
+
+    it("short-circuits optional background requests while offline", async () => {
+      const fetchMock = vi.fn(() => Promise.resolve({ ok: true, json: async () => ({}) }))
+      vi.stubGlobal("fetch", fetchMock)
+      document.body.dataset.connectivityState = "offline"
+      controller.radioEnabled = true
+      controller.currentTrack = {
+        itemId: "1",
+        source: "/audio/1.mp3",
+        radioEligible: true,
+        radioUrl: "/radio/1"
+      }
+      controller.queue = [ controller.currentTrack ]
+      controller.currentIndex = 0
+
+      controller.recordRecommendationStart("col-1")
+      await controller.maybeExtendRadioQueue({ force: true })
+      await controller.persistPreferences()
+      await controller.loadLyrics()
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      delete document.body.dataset.connectivityState
+    })
+
+    it("skips uncached tracks and plays the next downloaded track in queue while offline", () => {
+      document.body.dataset.offlineMediaScopeValue = "user-1"
+      document.body.dataset.connectivityState = "offline"
+      localStorage.setItem("sonzra:offline-media:user-1", JSON.stringify([
+        { source: "/audio/cached-3.mp3", title: "Cached 3" }
+      ]))
+      controller.queue = [
+        { source: "/audio/1.mp3", title: "Track 1" },
+        { source: "/audio/uncached-2.mp3", title: "Uncached 2" },
+        { source: "/audio/cached-3.mp3", title: "Cached 3" }
+      ]
+      controller.currentIndex = 0
+      const playQueueIndexSpy = vi.spyOn(controller, "playQueueIndex").mockImplementation(() => {})
+
+      controller.playNext()
+
+      expect(playQueueIndexSpy).toHaveBeenCalledWith(2)
+      delete document.body.dataset.connectivityState
+    })
+
+    it("pauses cleanly with feedback when no remaining queued track is downloaded offline", () => {
+      document.body.dataset.offlineMediaScopeValue = "user-1"
+      document.body.dataset.connectivityState = "offline"
+      localStorage.setItem("sonzra:offline-media:user-1", JSON.stringify([]))
+      controller.queue = [
+        { source: "/audio/1.mp3", title: "Track 1" },
+        { source: "/audio/uncached-2.mp3", title: "Uncached 2" }
+      ]
+      controller.currentIndex = 0
+      const pauseSpy = vi.spyOn(controller, "pause").mockImplementation(() => {})
+      const feedbackSpy = vi.spyOn(controller, "showFeedback").mockImplementation(() => {})
+
+      controller.playNext()
+
+      expect(pauseSpy).toHaveBeenCalledWith("offline-unavailable")
+      expect(feedbackSpy).toHaveBeenCalledWith("Not available offline — open Downloads to play saved music.")
+      delete document.body.dataset.connectivityState
+    })
+  })
+
   function addLyricsTargets() {
     document.querySelector("[data-controller='player']").insertAdjacentHTML("beforeend", `
       <button data-player-target="queueTab"></button><button data-player-target="lyricsTab"></button>

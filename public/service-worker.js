@@ -5,6 +5,9 @@ const OFFLINE_ASSET_CACHE = "sonzra-offline-assets-v2"
 const OFFLINE_MEDIA_PATH = /^\/server_connections\/[^/]+\/(?:audio|artwork)\/[^/]+$/
 const OFFLINE_SHELL_PATH = "/offline_shell"
 const OFFLINE_ASSET_PATH = /^\/(?:assets\/|brand\/|manifest\.json$|(?:icon|favicon|apple-touch-icon)[\w-]*\.(?:png|svg|ico)$)/
+const FINGERPRINTED_ASSET_PATH = /^\/assets\//
+const NAVIGATION_TIMEOUT_MS = 4_000
+const ASSET_TIMEOUT_MS = 3_000
 
 const CURRENT_CACHES = [
   OFFLINE_MEDIA_CACHE,
@@ -275,9 +278,19 @@ const OFFLINE_RECOVERY_HTML = `<!DOCTYPE html>
 </body>
 </html>`
 
+async function fetchWithTimeout(request, timeoutMs) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(request, { signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function documentOrOfflineShell(request) {
   try {
-    return await fetch(request)
+    return await fetchWithTimeout(request, NAVIGATION_TIMEOUT_MS)
   } catch (_) {
     try {
       const cache = await caches.open(OFFLINE_SHELL_CACHE)
@@ -299,8 +312,19 @@ function offlineRecoveryResponse() {
 }
 
 async function assetCopyOrNetwork(request) {
+  const requestUrl = new URL(request.url)
+  if (FINGERPRINTED_ASSET_PATH.test(requestUrl.pathname)) {
+    const cache = await caches.open(OFFLINE_ASSET_CACHE)
+    const cached = await cache.match(request)
+    if (cached) return cached
+
+    const response = await fetchWithTimeout(request, ASSET_TIMEOUT_MS)
+    if (response.ok) await cache.put(request, response.clone())
+    return response
+  }
+
   try {
-    const response = await fetch(request)
+    const response = await fetchWithTimeout(request, ASSET_TIMEOUT_MS)
     if (!response.ok) return response
 
     const cache = await caches.open(OFFLINE_ASSET_CACHE)
@@ -315,7 +339,7 @@ async function assetCopyOrNetwork(request) {
 }
 
 function isDocumentRequest(request) {
-  return request.mode === "navigate" || request.headers.get("Accept")?.includes("text/html")
+  return request.mode === "navigate"
 }
 
 async function offlineCopyOrNetwork(request) {
