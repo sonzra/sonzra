@@ -15,6 +15,8 @@ const QUEUE_TRANSITION_DURATION = 320
 const LOOKAHEAD_BUFFER_THRESHOLD = 15
 const BACKGROUND_HANDOFF_THRESHOLD = 0.35
 const EXTENDED_IDLE_THRESHOLD_MS = 15 * 60 * 1000
+const INTERRUPTION_RESUME_WINDOW_MS = 10_000
+const MAX_PAUSE_DIAGNOSTICS = 25
 
 export default class extends Controller {
   static targets = ["shell", "audio", "artwork", "title", "artist", "toggle", "timeline", "elapsed", "duration", "miniProgress", "miniProgressBar", "queuePanel", "queueList", "queueFeedback", "expandedArtwork", "expandedTitle", "expandedArtist", "expandedToggle", "expandedTimeline", "expandedElapsed", "expandedDuration", "repeat", "shuffle", "favorite", "radio", "volume", "clearDialog", "queueView", "lyricsView", "queueTab", "lyricsTab", "lyricsStatus", "lyricsList", "lyricsFollow", "visualizer", "wifiPreload", "trackSkip", "jumpBack", "jumpForward", "playbackRate", "muteButton", "muteIcon", "sleepButton", "sleepBadge", "sleepDialog"]
@@ -29,6 +31,10 @@ export default class extends Controller {
     this.shuffleMode = false
     this.shuffledIndices = []
     this.pausedAt = null
+    this.explicitPauseReason = null
+    this.audioSessionInterruptedAt = null
+    this.observedAudioSession = null
+    this.pauseDiagnostics = []
     this.sleepTimerInterval = null
     this.sleepFadeInterval = null
     this.sleepTimerEndAt = null
@@ -96,6 +102,7 @@ export default class extends Controller {
 
     this.persistQueue({ force: true })
     this.clearSyncRetry()
+    this.detachAudioSessionListener()
     window.removeEventListener("online", this.boundFlushOutbox)
     window.removeEventListener("pageshow", this.boundFlushOutbox)
     window.removeEventListener("keydown", this.boundHandleKeyDown)
@@ -242,12 +249,18 @@ export default class extends Controller {
     }
   }
 
-  pause() {
-    this.playbackRequested = false
+  pause(reason = "user") {
+    this.requestExplicitPause(reason)
     this.clearPlaybackRecovery()
     if (this.hasAudioTarget && !this.audioTarget.paused) {
       this.audioTarget.pause()
     }
+  }
+
+  requestExplicitPause(reason = "user") {
+    this.explicitPauseReason = reason
+    this.playbackRequested = false
+    this.audioSessionInterruptedAt = null
   }
 
   toggle() {
@@ -480,6 +493,8 @@ export default class extends Controller {
 
   handlePlay() {
     this.pausedAt = null
+    this.explicitPauseReason = null
+    this.audioSessionInterruptedAt = null
     this.setReconnectingState(false)
     this.syncPlayingState()
     this.startVisualizer()
@@ -494,7 +509,22 @@ export default class extends Controller {
 
   handlePause() {
     this.pausedAt = Date.now()
-    this.playbackRequested = false
+    const explicitReason = this.explicitPauseReason
+    this.explicitPauseReason = null
+    if (explicitReason) {
+      this.playbackRequested = false
+      this.audioSessionInterruptedAt = null
+      this.recordPauseDiagnostic(`explicit-${explicitReason}`)
+    } else if (this.audioTarget?.ended) {
+      this.playbackRequested = false
+      this.audioSessionInterruptedAt = null
+      this.recordPauseDiagnostic("ended")
+    } else {
+      if (this.playbackRequested && this.audioSessionInterruptedAt == null) {
+        this.audioSessionInterruptedAt = this.pausedAt
+      }
+      this.recordPauseDiagnostic("unexpected-dom-pause")
+    }
     this.cancelPreload()
     this.setReconnectingState(false)
     this.syncPlayingState()
@@ -507,6 +537,53 @@ export default class extends Controller {
     this.persistQueue({ force: true })
   }
 
+  handleAudioSessionStateChange() {
+    const session = this.observedAudioSession || navigator.audioSession
+    const state = session?.state
+    if (!state) return
+
+    if (state === "interrupted") {
+      if (this.playbackRequested) {
+        this.audioSessionInterruptedAt = Date.now()
+        this.recordPauseDiagnostic("audio-session-interrupted")
+      }
+      return
+    }
+
+    if (state === "active" && this.audioSessionInterruptedAt != null) {
+      const elapsed = Date.now() - this.audioSessionInterruptedAt
+      this.audioSessionInterruptedAt = null
+      if (this.playbackRequested && !this.audioTarget?.ended && this.audioTarget?.paused) {
+        if (elapsed <= INTERRUPTION_RESUME_WINDOW_MS) {
+          this.recordPauseDiagnostic("audio-session-auto-resume")
+          this.monitorPlayback(this.audioTarget.play())
+        } else {
+          this.playbackRequested = false
+          this.recordPauseDiagnostic("audio-session-resume-window-expired")
+        }
+      }
+    }
+  }
+
+  recordPauseDiagnostic(reason) {
+    if (!Array.isArray(this.pauseDiagnostics)) this.pauseDiagnostics = []
+    const entry = {
+      reason,
+      timestamp: Date.now(),
+      visibilityState: typeof document !== "undefined" ? document.visibilityState : "unknown",
+      audioSessionState: (typeof navigator !== "undefined" ? navigator.audioSession?.state : null) || null,
+      networkState: this.hasAudioTarget ? this.audioTarget.networkState : null,
+      readyState: this.hasAudioTarget ? this.audioTarget.readyState : null,
+      errorCode: this.hasAudioTarget ? (this.audioTarget.error?.code ?? null) : null
+    }
+    this.pauseDiagnostics.push(entry)
+    if (this.pauseDiagnostics.length > MAX_PAUSE_DIAGNOSTICS) {
+      this.pauseDiagnostics.splice(0, this.pauseDiagnostics.length - MAX_PAUSE_DIAGNOSTICS)
+    }
+    console.debug?.("[Sonzra Audio]", entry)
+    return entry
+  }
+
   reportProgress() {
     this.reportPlayback("progress")
   }
@@ -516,6 +593,7 @@ export default class extends Controller {
 
     if (this.sleepTimerMode === "track") {
       this.clearSleepTimer()
+      this.requestExplicitPause("sleep-timer")
       this.audioTarget?.pause()
       return
     }
@@ -694,6 +772,7 @@ export default class extends Controller {
     this.loadTrack(this.queue[this.currentIndex], {
       startPosition: selectedSource === rememberedSource ? Number(persistedState.position) || 0 : 0
     })
+    this.requestExplicitPause("offline-queue-init")
     this.audioTarget.pause()
     this.persistQueue({ force: true })
     this.renderQueue()
@@ -714,6 +793,7 @@ export default class extends Controller {
     }
 
     this.loadTrack(track, { startPosition: this.savedPosition })
+    this.requestExplicitPause("restore")
     this.audioTarget.pause()
   }
 
@@ -1234,7 +1314,7 @@ export default class extends Controller {
     this.hasReportedStart = false
     this.pausedAt = null
     this.lastReportedPosition = 0
-    this.playbackRequested = false
+    this.requestExplicitPause("clear")
     this.clearPlaybackRecovery()
     this.audioTarget.pause()
     this.audioTarget.removeAttribute("src")
@@ -1325,6 +1405,7 @@ export default class extends Controller {
     const remainingMs = this.sleepTimerEndAt - Date.now()
     if (remainingMs <= 0) {
       this.clearSleepFadeInterval()
+      this.requestExplicitPause("sleep-timer")
       this.audioTarget?.pause()
       if (this.hasAudioTarget && this.sleepOriginalVolume != null) {
         this.audioTarget.volume = this.sleepOriginalVolume
@@ -2223,6 +2304,7 @@ export default class extends Controller {
     this.boundHandlePageHide = this.handlePageHide.bind(this)
     this.boundReconcilePlayback = this.reconcilePlayback.bind(this)
     this.boundHandleVisibilityChange = this.handleVisibilityChange.bind(this)
+    this.boundHandleAudioSessionStateChange = this.handleAudioSessionStateChange.bind(this)
     this.boundHandleNativeMediaCommand = this.handleNativeMediaCommand.bind(this)
     this.boundSyncPageTrackControls = this.syncPageTrackControls.bind(this)
     this.boundDismissQueueMenu = this.dismissQueueMenu.bind(this)
@@ -2404,7 +2486,9 @@ export default class extends Controller {
     try {
       const artwork = new URL(this.currentTrack.artwork || "/brand/sonzra-mark.svg", window.location.origin).href
       mediaSession.metadata = new MediaMetadata({ title, artist, artwork: [ { src: artwork } ] })
-      mediaSession.playbackState = (this.playbackRequested || !this.audioTarget?.paused) ? "playing" : "paused"
+      const activelyPlaying = !this.audioTarget?.paused
+      const transitioningTrack = this.playbackRequested && this.audioSessionInterruptedAt == null
+      mediaSession.playbackState = (activelyPlaying || transitioningTrack) ? "playing" : "paused"
       mediaSession.setActionHandler("play", () => this.play())
       mediaSession.setActionHandler("pause", () => this.pause())
       mediaSession.setActionHandler("stop", () => this.pause())
@@ -2439,9 +2523,25 @@ export default class extends Controller {
 
     try {
       navigator.audioSession.type = "playback"
+      this.attachAudioSessionListener(navigator.audioSession)
     } catch (_) {
       // Audio Session is optional; unsupported browsers use HTML audio normally.
     }
+  }
+
+  attachAudioSessionListener(session) {
+    if (!session?.addEventListener || this.observedAudioSession === session) return
+
+    this.detachAudioSessionListener()
+    session.addEventListener("statechange", this.boundHandleAudioSessionStateChange)
+    this.observedAudioSession = session
+  }
+
+  detachAudioSessionListener() {
+    if (!this.observedAudioSession) return
+
+    this.observedAudioSession.removeEventListener?.("statechange", this.boundHandleAudioSessionStateChange)
+    this.observedAudioSession = null
   }
 
   syncPageTrackControls() {

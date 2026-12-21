@@ -1876,6 +1876,152 @@ describe("player controller", () => {
     })
   })
 
+  describe("audioSession interruption recovery & pause diagnostics (#49)", () => {
+    it("preserves playbackRequested on unexpected DOM pause and records diagnostic metadata", () => {
+      const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {})
+      controller.audioTarget.src = "/audio/track.mp3"
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" })
+      controller.playbackRequested = true
+
+      controller.handlePause()
+
+      expect(controller.playbackRequested).toBe(true)
+      expect(controller.pauseDiagnostics.length).toBeGreaterThanOrEqual(1)
+      const entry = controller.pauseDiagnostics[controller.pauseDiagnostics.length - 1]
+      expect(entry.reason).toBe("unexpected-dom-pause")
+      expect(entry.visibilityState).toBe("hidden")
+      expect(entry).toHaveProperty("networkState")
+      expect(entry).toHaveProperty("readyState")
+      expect(debugSpy).toHaveBeenCalled()
+    })
+
+    it("clears playbackRequested on explicit pause() and never auto-resumes on audioSession active", () => {
+      let stateChangeHandler = null
+      const mockAudioSession = {
+        type: "playback",
+        state: "active",
+        addEventListener: vi.fn((event, handler) => { if (event === "statechange") stateChangeHandler = handler }),
+        removeEventListener: vi.fn()
+      }
+      vi.stubGlobal("navigator", { audioSession: mockAudioSession })
+      controller.configureAudioSession()
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      controller.playbackRequested = true
+
+      controller.pause()
+      controller.handlePause()
+      expect(controller.playbackRequested).toBe(false)
+
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      mockAudioSession.state = "interrupted"
+      stateChangeHandler()
+      mockAudioSession.state = "active"
+      stateChangeHandler()
+
+      expect(controller.audioTarget.play).not.toHaveBeenCalled()
+    })
+
+    it("auto-resumes when audioSession returns interrupted -> active within 10s without explicit pause", () => {
+      const realNow = Date.now
+      let now = 1_000_000
+      vi.spyOn(Date, "now").mockImplementation(() => now)
+
+      let stateChangeHandler = null
+      const mockAudioSession = {
+        type: "playback",
+        state: "active",
+        addEventListener: vi.fn((event, handler) => { if (event === "statechange") stateChangeHandler = handler }),
+        removeEventListener: vi.fn()
+      }
+      vi.stubGlobal("navigator", { audioSession: mockAudioSession })
+      controller.configureAudioSession()
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      controller.playbackRequested = true
+
+      mockAudioSession.state = "interrupted"
+      stateChangeHandler()
+      controller.handlePause()
+      now += 4_000
+
+      mockAudioSession.state = "active"
+      stateChangeHandler()
+
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+      expect(controller.pauseDiagnostics.some((entry) => entry.reason === "audio-session-auto-resume")).toBe(true)
+
+      Date.now = realNow
+    })
+
+    it("does not auto-resume when interruption lasts longer than 10s", () => {
+      const realNow = Date.now
+      let now = 1_000_000
+      vi.spyOn(Date, "now").mockImplementation(() => now)
+
+      let stateChangeHandler = null
+      const mockAudioSession = {
+        type: "playback",
+        state: "active",
+        addEventListener: vi.fn((event, handler) => { if (event === "statechange") stateChangeHandler = handler }),
+        removeEventListener: vi.fn()
+      }
+      vi.stubGlobal("navigator", { audioSession: mockAudioSession })
+      controller.configureAudioSession()
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      controller.playbackRequested = true
+
+      mockAudioSession.state = "interrupted"
+      stateChangeHandler()
+      controller.handlePause()
+      now += 15_000
+
+      mockAudioSession.state = "active"
+      stateChangeHandler()
+
+      expect(controller.audioTarget.play).not.toHaveBeenCalled()
+      expect(controller.playbackRequested).toBe(false)
+      expect(controller.pauseDiagnostics.some((entry) => entry.reason === "audio-session-resume-window-expired")).toBe(true)
+
+      Date.now = realNow
+    })
+
+    it("reports actual DOM paused state to mediaSession.playbackState during unexpected pause", () => {
+      const mockMediaSession = {
+        metadata: null,
+        playbackState: "playing",
+        setActionHandler: vi.fn(),
+        setPositionState: vi.fn()
+      }
+      class MockMediaMetadata { constructor(data) { Object.assign(this, data) } }
+      vi.stubGlobal("MediaMetadata", MockMediaMetadata)
+      vi.stubGlobal("navigator", { mediaSession: mockMediaSession })
+
+      controller.currentTrack = { source: "/audio/track.mp3", title: "Track", artist: "Artist" }
+      controller.playbackRequested = true
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+
+      controller.handlePause()
+
+      expect(mockMediaSession.playbackState).toBe("paused")
+    })
+
+    it("caps pauseDiagnostics ring buffer at 25 entries", () => {
+      for (let i = 0; i < 35; i += 1) {
+        controller.recordPauseDiagnostic(`event-${i}`)
+      }
+      expect(controller.pauseDiagnostics.length).toBe(25)
+      expect(controller.pauseDiagnostics[0].reason).toBe("event-10")
+      expect(controller.pauseDiagnostics[24].reason).toBe("event-34")
+    })
+  })
+
   function addLyricsTargets() {
     document.querySelector("[data-controller='player']").insertAdjacentHTML("beforeend", `
       <button data-player-target="queueTab"></button><button data-player-target="lyricsTab"></button>
