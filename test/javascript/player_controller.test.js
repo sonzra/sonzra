@@ -1864,6 +1864,30 @@ describe("player controller", () => {
       expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
     })
 
+    it("handles native media seek, duck, and unduck commands cleanly", () => {
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.volume = 0.8
+      Object.defineProperty(controller.audioTarget, "duration", { configurable: true, value: 180 })
+      const syncSpy = vi.spyOn(controller, "syncNativeMedia").mockImplementation(() => {})
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "seek", positionSeconds: 42 } }))
+      expect(controller.audioTarget.currentTime).toBe(42)
+      expect(syncSpy).toHaveBeenCalled()
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "seek", positionSeconds: 999 } }))
+      expect(controller.audioTarget.currentTime).toBe(180)
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "duck", factor: 0.25 } }))
+      expect(controller.audioTarget.volume).toBeCloseTo(0.2)
+
+      // Duplicate duck must not overwrite saved pre-duck volume
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "duck", factor: 0.25 } }))
+      expect(controller.audioTarget.volume).toBeCloseTo(0.2)
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "unduck" } }))
+      expect(controller.audioTarget.volume).toBeCloseTo(0.8)
+    })
+
     it("keeps toggle() as a no-op when audioTarget has no src", () => {
       controller.audioTarget.removeAttribute("src")
       controller.audioTarget.play = vi.fn(() => Promise.resolve())

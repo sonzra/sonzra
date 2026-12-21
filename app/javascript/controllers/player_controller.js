@@ -2497,6 +2497,33 @@ export default class extends Controller {
       case "previous":
         this.previous()
         break
+      case "seek": {
+        const requested = Number(event.detail?.positionSeconds)
+        if (!Number.isFinite(requested) || !this.hasAudioTarget) break
+        const duration = Number(this.audioTarget.duration)
+        const clamped = Number.isFinite(duration) && duration > 0
+          ? Math.min(Math.max(requested, 0), duration)
+          : Math.max(requested, 0)
+        this.audioTarget.currentTime = clamped
+        this.updateTimeline()
+        this.syncNativeMedia()
+        break
+      }
+      case "duck": {
+        if (!this.hasAudioTarget) break
+        const factor = Math.min(1, Math.max(0, Number(event.detail?.factor ?? 0.25)))
+        if (this.preDuckVolume == null) {
+          this.preDuckVolume = Number(this.audioTarget.volume)
+        }
+        this.audioTarget.volume = this.preDuckVolume * factor
+        break
+      }
+      case "unduck": {
+        if (!this.hasAudioTarget || this.preDuckVolume == null) break
+        this.audioTarget.volume = this.preDuckVolume
+        this.preDuckVolume = null
+        break
+      }
     }
   }
 
