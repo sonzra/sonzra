@@ -25,6 +25,7 @@ describe("offline service worker", () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   })
 
@@ -166,6 +167,88 @@ describe("offline service worker", () => {
     expect(caches.delete).not.toHaveBeenCalledWith("sonzra-offline-assets-v2")
     expect(caches.delete).not.toHaveBeenCalledWith("unrelated-cache")
     expect(self.clients.claim).toHaveBeenCalled()
+  })
+
+  it("aborts hanging navigation fetches after 4s and falls back to the offline shell", async () => {
+    vi.useFakeTimers()
+    const offlineScreen = { offline: true }
+    cache.match.mockResolvedValue(offlineScreen)
+    fetch.mockImplementation((_request, { signal } = {}) => new Promise((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")))
+    }))
+    const event = documentRequestEvent("http://sonzra.test/library/albums")
+
+    handlers.fetch(event)
+    await vi.advanceTimersByTimeAsync(4_000)
+
+    await expect(event.response).resolves.toBe(offlineScreen)
+    vi.useRealTimers()
+  })
+
+  it("does not intercept sub-page HTML fetches that are not full navigations", () => {
+    const event = {
+      request: {
+        method: "GET",
+        mode: "cors",
+        url: "http://sonzra.test/library/albums",
+        headers: new Headers({ Accept: "text/html" })
+      },
+      respondWith(response) { this.response = response }
+    }
+
+    handlers.fetch(event)
+
+    expect(event.response).toBeUndefined()
+  })
+
+  it("serves cached fingerprinted /assets/* cache-first without hitting network", async () => {
+    const cachedAsset = { cached: true }
+    cache.match.mockResolvedValueOnce(cachedAsset)
+    const event = requestEvent("http://sonzra.test/assets/redesign-abc123.css")
+
+    handlers.fetch(event)
+
+    await expect(event.response).resolves.toBe(cachedAsset)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it("fetches and caches uncached fingerprinted /assets/* only when response is ok", async () => {
+    cache.match.mockResolvedValueOnce(undefined)
+    const asset = { ok: true, clone: vi.fn(() => ({ cloned: true })) }
+    fetch.mockResolvedValueOnce(asset)
+    const event = requestEvent("http://sonzra.test/assets/redesign-abc123.css")
+
+    handlers.fetch(event)
+
+    await expect(event.response).resolves.toBe(asset)
+    expect(cache.put).toHaveBeenCalledWith(event.request, { cloned: true })
+
+    cache.put.mockClear()
+    cache.match.mockResolvedValueOnce(undefined)
+    const errorResponse = { ok: false, status: 500 }
+    fetch.mockResolvedValueOnce(errorResponse)
+    const failEvent = requestEvent("http://sonzra.test/assets/missing-abc123.css")
+
+    handlers.fetch(failEvent)
+
+    await expect(failEvent.response).resolves.toBe(errorResponse)
+    expect(cache.put).not.toHaveBeenCalled()
+  })
+
+  it("aborts hanging non-fingerprinted asset fetches after 3s and falls back to cache", async () => {
+    vi.useFakeTimers()
+    const cachedIcon = { cached: true }
+    cache.match.mockResolvedValueOnce(cachedIcon)
+    fetch.mockImplementation((_request, { signal } = {}) => new Promise((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")))
+    }))
+    const event = requestEvent("http://sonzra.test/icon-192.png")
+
+    handlers.fetch(event)
+    await vi.advanceTimersByTimeAsync(3_000)
+
+    await expect(event.response).resolves.toBe(cachedIcon)
+    vi.useRealTimers()
   })
 
   function requestEvent(url, range = null) {
