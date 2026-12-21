@@ -34,6 +34,15 @@ body.redesign { margin: 0; overflow-x: hidden; }
 .redesign :where(h1, h2, h3, p) { overflow-wrap: anywhere; }
 .redesign :where(button, input, select, textarea) { border: 0; }
 .redesign :where(button, [role="button"]) { cursor: pointer; }
+/* iOS touch & text selection hygiene */
+.redesign :where(button, [role="button"], [data-action], input[type="submit"], input[type="button"], .listen-card, .redesign-topbar a, .redesign-profile__menu a, .redesign-mobile-menu a, .listen-player button, .primary-button, .secondary-button, .ghost-button, .listen-outline-button, .back-link) {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+.redesign .listen-card img { -webkit-user-drag: none; -webkit-touch-callout: none; }
 .redesign [hidden] { display: none !important; }
 .redesign svg { display: block; width: 1em; height: 1em; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 .redesign .primary-button, .redesign .secondary-button, .redesign .ghost-button, .redesign .listen-outline-button { display: inline-flex; min-height: 42px; align-items: center; justify-content: center; gap: 8px; padding: 0 15px; color: var(--rz-text); font-size: 12px; font-weight: 800; text-decoration: none; cursor: pointer; }
