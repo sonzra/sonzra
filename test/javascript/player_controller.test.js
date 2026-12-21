@@ -2022,6 +2022,47 @@ describe("player controller", () => {
     })
   })
 
+  describe("global connectivity state integration (#51)", () => {
+    it("skips playback report fetches when body connectivityState is offline even if navigator.onLine is true", async () => {
+      Object.defineProperty(navigator, "onLine", { configurable: true, value: true })
+      document.body.dataset.connectivityState = "offline"
+      const fetchMock = vi.fn(() => Promise.resolve({ ok: true }))
+      vi.stubGlobal("fetch", fetchMock)
+      controller.currentTrack = { source: "/audio/1.mp3", itemId: "1", reportingUrl: "/server_connections/1/playback_report" }
+      controller.outbox = { supported: () => true, enqueue: vi.fn(() => Promise.resolve()), pendingEvents: vi.fn(() => Promise.resolve([])) }
+
+      controller.reportPlayback("progress")
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(controller.outbox.enqueue).toHaveBeenCalled()
+      delete document.body.dataset.connectivityState
+    })
+
+    it("emits sonzra:network-error when a playback report fetch rejects", async () => {
+      delete document.body.dataset.connectivityState
+      const networkErrorSpy = vi.fn()
+      window.addEventListener("sonzra:network-error", networkErrorSpy)
+      vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("Network failed"))))
+      controller.currentTrack = { source: "/audio/1.mp3", itemId: "1", reportingUrl: "/server_connections/1/playback_report" }
+      controller.outbox = { supported: () => true, enqueue: vi.fn(() => Promise.resolve()), pendingEvents: vi.fn(() => Promise.resolve([])) }
+
+      controller.reportPlayback("progress")
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(networkErrorSpy).toHaveBeenCalled()
+      window.removeEventListener("sonzra:network-error", networkErrorSpy)
+    })
+
+    it("flushes outbox on sonzra:connectivity-change online event", () => {
+      const flushSpy = vi.spyOn(controller, "flushOutbox").mockImplementation(() => {})
+
+      window.dispatchEvent(new CustomEvent("sonzra:connectivity-change", { detail: { state: "online" } }))
+
+      expect(flushSpy).toHaveBeenCalled()
+    })
+  })
+
   function addLyricsTargets() {
     document.querySelector("[data-controller='player']").insertAdjacentHTML("beforeend", `
       <button data-player-target="queueTab"></button><button data-player-target="lyricsTab"></button>

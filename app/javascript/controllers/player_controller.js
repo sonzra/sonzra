@@ -74,6 +74,7 @@ export default class extends Controller {
     this.audioTarget.addEventListener("stalled", this.boundHandleBuffering)
     this.audioTarget.addEventListener("error", this.boundHandlePlaybackError)
     window.addEventListener("online", this.boundFlushOutbox)
+    window.addEventListener("sonzra:connectivity-change", this.boundHandleConnectivityChange)
     window.addEventListener("pagehide", this.boundHandlePageHide)
     window.addEventListener("pageshow", this.boundReconcilePlayback)
     window.addEventListener("pageshow", this.boundFlushOutbox)
@@ -86,6 +87,18 @@ export default class extends Controller {
     this.reconcilePlayback()
     this.syncPageTrackControls()
     this.flushOutbox()
+  }
+
+  isOffline() {
+    return this.offlineMode || document.body?.dataset?.connectivityState === "offline" || (typeof navigator !== "undefined" && navigator.onLine === false)
+  }
+
+  handleConnectivityChange(event) {
+    if (event.detail?.state === "online") {
+      this.syncRetryAttempts = 0
+      this.clearSyncRetry()
+      this.flushOutbox()
+    }
   }
 
   offlineValueChanged(value) {
@@ -104,6 +117,7 @@ export default class extends Controller {
     this.clearSyncRetry()
     this.detachAudioSessionListener()
     window.removeEventListener("online", this.boundFlushOutbox)
+    window.removeEventListener("sonzra:connectivity-change", this.boundHandleConnectivityChange)
     window.removeEventListener("pageshow", this.boundFlushOutbox)
     window.removeEventListener("keydown", this.boundHandleKeyDown)
     this.audioTarget.removeEventListener("timeupdate", this.boundUpdateTimeline)
@@ -1687,7 +1701,7 @@ export default class extends Controller {
       occurredAt: new Date().toISOString()
     }
 
-    if (this.offlineMode || !this.currentTrack.reportingUrl) {
+    if (this.isOffline() || !this.currentTrack.reportingUrl) {
       this.outbox?.enqueue(payload)?.catch(() => {})
       return
     }
@@ -1715,6 +1729,7 @@ export default class extends Controller {
         }
       }).catch(() => {
         this.outbox?.enqueue(payload)?.catch(() => {})
+        window.dispatchEvent(new CustomEvent("sonzra:network-error", { detail: { source: "playback-report" } }))
       })
     } catch (_) {
       this.outbox?.enqueue(payload)?.catch(() => {})
@@ -1730,7 +1745,7 @@ export default class extends Controller {
 
   async flushOutbox() {
     if (this.isFlushingOutbox || !this.outbox || !this.outbox.supported()) return
-    if (this.offlineMode || (typeof navigator !== "undefined" && navigator.onLine === false)) return
+    if (this.isOffline()) return
 
     this.isFlushingOutbox = true
     let totalSynced = 0
@@ -2310,6 +2325,7 @@ export default class extends Controller {
     this.boundDismissQueueMenu = this.dismissQueueMenu.bind(this)
     this.boundUpdateQueueScrollHint = this.updateQueueScrollHint.bind(this)
     this.boundFlushOutbox = this.flushOutbox.bind(this)
+    this.boundHandleConnectivityChange = this.handleConnectivityChange.bind(this)
     this.boundHandleKeyDown = this.handleKeyDown.bind(this)
     this.boundTickSleepTimer = this.tickSleepTimer.bind(this)
   }
