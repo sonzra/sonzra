@@ -1793,6 +1793,89 @@ describe("player controller", () => {
     })
   })
 
+  describe("explicit play/pause/stop MediaSession and native media handlers (#48)", () => {
+    it("wires mediaSession play, pause, and stop handlers idempotently instead of toggling", () => {
+      const actionHandlers = {}
+      const mockMediaSession = {
+        metadata: null,
+        playbackState: "none",
+        setActionHandler: vi.fn((action, handler) => { actionHandlers[action] = handler }),
+        setPositionState: vi.fn()
+      }
+      class MockMediaMetadata { constructor(data) { Object.assign(this, data) } }
+      vi.stubGlobal("MediaMetadata", MockMediaMetadata)
+      vi.stubGlobal("navigator", { mediaSession: mockMediaSession })
+
+      controller.currentTrack = { source: "/audio/track.mp3", title: "Track", artist: "Artist" }
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+
+      controller.syncBrowserMedia()
+
+      // Duplicate play while already playing does not pause
+      actionHandlers.play()
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      actionHandlers.play()
+      expect(controller.audioTarget.pause).not.toHaveBeenCalled()
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+
+      // Duplicate pause while already paused does not resume, and clears playbackRequested
+      actionHandlers.pause()
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(1)
+      expect(controller.playbackRequested).toBe(false)
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      controller.playbackRequested = true
+      controller.playbackRecoveryTimeout = window.setTimeout(() => {}, 5_000)
+      actionHandlers.pause()
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(1)
+      expect(controller.playbackRequested).toBe(false)
+      expect(controller.playbackRecoveryTimeout).toBe(null)
+
+      // Stop handler delegates to pause()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      controller.playbackRequested = true
+      actionHandlers.stop()
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(2)
+      expect(controller.playbackRequested).toBe(false)
+    })
+
+    it("handles native media play/pause commands idempotently", () => {
+      controller.audioTarget.src = "/audio/track.mp3"
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "play" } }))
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: false })
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "play" } }))
+      expect(controller.audioTarget.pause).not.toHaveBeenCalled()
+
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "pause" } }))
+      expect(controller.audioTarget.pause).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(controller.audioTarget, "paused", { configurable: true, writable: true, value: true })
+      window.dispatchEvent(new CustomEvent("sonzra:native-media-command", { detail: { command: "pause" } }))
+      expect(controller.audioTarget.play).toHaveBeenCalledTimes(1)
+    })
+
+    it("keeps toggle() as a no-op when audioTarget has no src", () => {
+      controller.audioTarget.removeAttribute("src")
+      controller.audioTarget.play = vi.fn(() => Promise.resolve())
+      controller.audioTarget.pause = vi.fn()
+
+      controller.toggle()
+
+      expect(controller.audioTarget.play).not.toHaveBeenCalled()
+      expect(controller.audioTarget.pause).not.toHaveBeenCalled()
+    })
+  })
+
   function addLyricsTargets() {
     document.querySelector("[data-controller='player']").insertAdjacentHTML("beforeend", `
       <button data-player-target="queueTab"></button><button data-player-target="lyricsTab"></button>

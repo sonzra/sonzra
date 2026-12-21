@@ -242,20 +242,23 @@ export default class extends Controller {
     }
   }
 
+  pause() {
+    this.playbackRequested = false
+    this.clearPlaybackRecovery()
+    if (this.hasAudioTarget && !this.audioTarget.paused) {
+      this.audioTarget.pause()
+    }
+  }
+
   toggle() {
     this.configureAudioSession()
 
     if (!this.audioTarget.src) return
 
     if (this.audioTarget.paused) {
-      this.refreshStaleConnectionIfIdle()
-      this.playbackRequested = true
-      const playback = this.audioTarget.play()
-      this.monitorPlayback(playback)
+      this.play()
     } else {
-      this.playbackRequested = false
-      this.clearPlaybackRecovery()
-      this.audioTarget.pause()
+      this.pause()
     }
   }
 
@@ -2356,8 +2359,10 @@ export default class extends Controller {
   handleNativeMediaCommand(event) {
     switch (event.detail?.command) {
       case "play":
+        this.play()
+        break
       case "pause":
-        this.toggle()
+        this.pause()
         break
       case "next":
         this.next()
@@ -2400,8 +2405,9 @@ export default class extends Controller {
       const artwork = new URL(this.currentTrack.artwork || "/brand/sonzra-mark.svg", window.location.origin).href
       mediaSession.metadata = new MediaMetadata({ title, artist, artwork: [ { src: artwork } ] })
       mediaSession.playbackState = (this.playbackRequested || !this.audioTarget?.paused) ? "playing" : "paused"
-      mediaSession.setActionHandler("play", () => this.toggle())
-      mediaSession.setActionHandler("pause", () => this.toggle())
+      mediaSession.setActionHandler("play", () => this.play())
+      mediaSession.setActionHandler("pause", () => this.pause())
+      mediaSession.setActionHandler("stop", () => this.pause())
       mediaSession.setActionHandler("previoustrack", () => this.previous())
       mediaSession.setActionHandler("nexttrack", () => this.next())
       mediaSession.setActionHandler("seekbackward", (details) => this.skipBackward(details?.seekOffset || 15))
