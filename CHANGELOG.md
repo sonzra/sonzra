@@ -4,6 +4,30 @@
 
 No changes yet.
 
+## 1.1.1 — 2026-12-21
+
+### Added
+
+- **Native Media Bridge Seek & Audio Ducking:**
+  - Extended `sonzra:native-media-command` in `player_controller.js` to handle `seek` (clamped to `[0, duration]`), `duck` (saving pre-duck volume across duplicate events), and `unduck` commands for native clients such as `sonzra-android` (#54).
+- **Offline Transition UX & Manual Offline Mode:**
+  - Added a persistent non-blocking `#offline-banner` with direct Downloads access and a `localStorage`-backed manual **Offline Mode** toggle in the profile and mobile navigation menus (#52, #53).
+  - Short-circuited optional background requests (radio extension, lyrics, preferences, recommendation events) while offline, and added offline queue skipping to the next downloaded track (or clean pause with feedback) (#52, #53).
+  - Preserved manual Offline Mode on reconnect with a *"Back online — Exit Offline Mode?"* prompt (#52, #53).
+
+### Fixed
+
+- **Minimized Mobile Player Controls:**
+  - Replaced outdated `nth-child()` selectors on `.listen-player__controls > button` in `redesign.css` (both `<=760px` and `<=700px` breakpoints) with semantic selectors respecting `[hidden]`, restoring the missing Play/Pause and transport controls on phones and PWAs (#55).
+- **iOS Touch & Text Selection Hygiene:**
+  - Disabled `-webkit-user-select`, `user-select`, and `-webkit-touch-callout` and added `touch-action: manipulation` on interactive controls, navigation links, card chrome, and player buttons (plus `-webkit-user-drag: none` on `.listen-card img`), while keeping lyrics, inputs, and prose selectable (#47, #53).
+- **Background Audio & MediaSession Reliability:**
+  - Added idempotent `pause()` and wired `mediaSession` (`play`, `pause`, `stop`) and `sonzra:native-media-command` (`play`, `pause`) to explicit methods instead of `toggle()` to prevent state inversion (#48, #53).
+  - Preserved playback intent on unexpected OS-initiated DOM pauses, added `navigator.audioSession` `"statechange"` handling with a bounded 10s auto-resume window on `"interrupted"` → `"active"`, kept `mediaSession.playbackState` accurate during interruptions, and added a bounded 25-entry pause diagnostics ring buffer (#49, #53).
+- **Service Worker Timeouts & Global Airplane Mode Detection:**
+  - Added `AbortController` fetch timeouts (**4s** navigation, **3s** non-fingerprinted assets), cache-first serving for fingerprinted `/assets/*`, and restricted `/offline_shell` fallback to `request.mode === "navigate"` to protect persistent `<audio>` playback (#50, #53).
+  - Mounted `offline-connection` globally with `3s` `/up` probes, `10s` polling only while offline, and shared `sonzra:connectivity-change` / `sonzra:network-error` events across playback reporting and outbox flushing (#51, #53).
+
 ## 1.1.0 — 2026-11-13
 
 ### Added
