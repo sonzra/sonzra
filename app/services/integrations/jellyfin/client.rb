@@ -90,7 +90,7 @@ module Integrations
         podcast_library = podcast_library(user_id, token)
         podcast_album_ids = podcast_library ? podcast_album_ids(user_id, token, podcast_library) : []
         kind = media_kind(item, user_id, token, podcast_library)
-        return non_music_item_details(item, token, kind) unless kind == :music
+        return non_music_item_details(item, user_id, token, kind) unless kind == :music
 
         artist = item["Type"] == "MusicArtist"
         album = item["Type"] == "Audio" && item["AlbumId"] ? get("Users/#{user_id}/Items/#{item["AlbumId"]}", token, Fields: "AlbumArtists,Overview") : item
@@ -683,14 +683,20 @@ module Integrations
         item_ancestors(item.fetch("Id"), token).pluck("Id").include?(podcast_library.fetch("Id")) ? :podcast : :music
       end
 
-      def non_music_item_details(item, token, kind)
+      def non_music_item_details(item, user_id, token, kind)
+        tracks = if kind == :podcast && item["Type"] == "MusicAlbum"
+          optional_items { all_items(user_id, token, ParentId: item.fetch("Id"), IncludeItemTypes: "Audio", SortBy: "PremiereDate,IndexNumber", sort_order: "Descending") }
+        else
+          []
+        end
+
         LibraryItemDetailsResponseData.new(
           details: {
             item: item,
             album: item,
             kind: kind,
             chapters: kind == :audiobook ? optional_items { get("Items/#{item.fetch("Id")}/Chapters", token).fetch("Items", []) } : [],
-            tracks: [],
+            tracks: tracks,
             other_albums: [],
             similar_albums: []
           },
