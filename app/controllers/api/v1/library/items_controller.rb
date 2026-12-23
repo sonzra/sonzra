@@ -95,7 +95,20 @@ module Api
             playback_position_ticks: position_ticks,
             playback_position_seconds: (position_ticks.to_f / 10_000_000).round(1),
             server_connection_id: current_connection.id,
-            chapters: details[:chapters] || []
+            chapters: details[:chapters] || [],
+            tracks: format_tracks(details[:tracks], item),
+            episodes: Array(details[:tracks]).map do |ep|
+              ep_ticks = ep["RunTimeTicks"].to_i
+              {
+                id: ep["Id"].to_s,
+                name: ep["Name"],
+                description: ep["Overview"],
+                publish_date: ep["PremiereDate"]&.to_s&.slice(0, 10),
+                duration_seconds: ep_ticks.positive? ? (ep_ticks.to_f / 10_000_000).round : 0,
+                stream_url: audio_stream_url(current_connection, ep["Id"]),
+                artwork_url: artwork_url_for(current_connection, ep["Id"])
+              }
+            end
           }
         end
 
