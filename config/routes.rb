@@ -62,6 +62,9 @@ Rails.application.routes.draw do
       namespace :library do
         resources :artists, only: :index
         resources :albums, only: :index
+        resources :playlists, only: :index
+        resources :audiobooks, only: :index
+        resources :podcasts, only: :index
         resources :items, only: :show
       end
 
